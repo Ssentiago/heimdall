@@ -40,10 +40,18 @@ For frontend hot reload run `bun run dev` in `frontend/` separately.
 
 ## Adding a subsystem
 
-Each subsystem is a library crate under `crates/`. It exposes an async entry
-point and gets started from `crates/heimdall/src/main.rs`, so all subsystems run
-in one binary. Add the crate to `members` in the workspace `Cargo.toml`, add it
-as a path dependency of `heimdall`, and start it in `main.rs`.
+Each subsystem is a library crate under `crates/` with a `run`-style async entry
+point that takes a `CancellationToken` and returns when it is cancelled. Add the
+crate to `members` in the workspace `Cargo.toml`, add it as a path dependency of
+`heimdall`, and spawn it in `crates/heimdall/src/main.rs`.
+
+## Process model
+
+All subsystems run in one binary under a `JoinSet`. If any subsystem task exits,
+the process logs it, cancels the token and exits with code 1, so the supervisor
+(systemd, Docker) restarts the whole unit. SIGTERM and Ctrl+C trigger a graceful
+shutdown: the token is cancelled, each subsystem drains its work and the process
+exits with code 0.
 
 ## API
 

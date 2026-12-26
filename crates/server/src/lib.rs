@@ -2,9 +2,16 @@ mod assets;
 mod routes;
 
 use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
-/// Runs the HTTP subsystem until the listener stops. The binary crate owns
-/// the process: it binds the socket and starts every subsystem.
-pub async fn serve(listener: TcpListener) -> std::io::Result<()> {
-    axum::serve(listener, routes::router()).await
+/// Binds the HTTP subsystem to its port and serves until the token is
+/// cancelled, draining in-flight requests first.
+pub async fn run(port: u16, token: CancellationToken) -> std::io::Result<()> {
+    let addr = format!("0.0.0.0:{port}");
+    let listener = TcpListener::bind(&addr).await?;
+    tracing::info!("http listening on {addr}");
+
+    axum::serve(listener, routes::router())
+        .with_graceful_shutdown(token.cancelled_owned())
+        .await
 }
