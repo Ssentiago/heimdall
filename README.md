@@ -9,7 +9,10 @@ Homelab manager.
 
 ## Layout
 
-- `crates/server`: HTTP server. Embeds `frontend/dist` into the binary at compile time.
+- `crates/heimdall`: binary crate, the composition root. Binds the socket and runs
+  every subsystem in one process.
+- `crates/server`: HTTP subsystem as a library crate. Embeds `frontend/dist` into
+  the binary at compile time.
 - `frontend`: React application.
 
 ## Configuration
@@ -27,13 +30,20 @@ cd frontend
 bun install
 bun run build
 cd ..
-cargo run -p heimdall-server
+cargo run -p heimdall
 ```
 
 The frontend must be built before compiling the server, because the build output
 is embedded into the binary.
 
 For frontend hot reload run `bun run dev` in `frontend/` separately.
+
+## Adding a subsystem
+
+Each subsystem is a library crate under `crates/`. It exposes an async entry
+point and gets started from `crates/heimdall/src/main.rs`, so all subsystems run
+in one binary. Add the crate to `members` in the workspace `Cargo.toml`, add it
+as a path dependency of `heimdall`, and start it in `main.rs`.
 
 ## API
 

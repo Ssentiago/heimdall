@@ -150,6 +150,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "heimdall"
+version = "0.1.0"
+dependencies = [
+ "heimdall-server",
+ "tokio",
+]
+
+[[package]]
 name = "heimdall-server"
 version = "0.1.0"
 dependencies = [

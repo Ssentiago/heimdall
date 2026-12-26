@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/server"]
+members = ["crates/heimdall", "crates/server"]
 
 [profile.release]
 lto = true
