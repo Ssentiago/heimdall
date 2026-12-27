@@ -1,3 +1,4 @@
+mod handler;
 mod peer;
 
 use std::fs;
@@ -5,9 +6,17 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use tokio::io::AsyncReadExt;
+use heimdall_protocol::{
+    read_message, write_message, CodecError, ErrorCode, ErrorObject, Request, Response,
+    MAX_MESSAGE_BYTES,
+};
+use tokio::io::{AsyncWrite, BufReader};
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(not(target_os = "linux"))]
@@ -23,10 +32,18 @@ const SOCKET_PATH: &str = "/run/heimdall/privileged.sock";
 /// be steerable at runtime.
 const CLIENT_USER: &str = "heimdall";
 
+/// How long a client may leave a request unanswered before the connection is
+/// closed.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many connections the helper serves at once. Beyond this, accepts are
+/// dropped: a bounded helper cannot be run out of file descriptors by its own
+/// client.
+const MAX_CONNECTIONS: usize = 8;
+
 /// Composition root of the privileged binary. Listens on a unix socket for
-/// the main heimdall process and runs privileged operations on its behalf.
-/// The protocol is not defined yet, so all a connection gets is a credentials
-/// check and an open stream.
+/// the main heimdall process and runs privileged operations on its behalf,
+/// speaking the NDJSON protocol of `heimdall-protocol`.
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
@@ -116,11 +133,23 @@ fn restrict_socket(path: &Path) -> io::Result<()> {
 /// present the client uid through `SO_PEERCRED`; anything else is logged and
 /// dropped without reading a single byte.
 async fn serve(listener: UnixListener, client_uid: u32, token: CancellationToken) {
+    let started = Instant::now();
+    let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+
     loop {
         tokio::select! {
             _ = token.cancelled() => return,
             result = listener.accept() => match result {
-                Ok((stream, _addr)) => handle_connection(stream, client_uid),
+                Ok((stream, _addr)) => {
+                    let permit = match Arc::clone(&connections).try_acquire_owned() {
+                        Ok(permit) => permit,
+                        Err(_) => {
+                            tracing::warn!("connection limit reached, dropping connection");
+                            continue;
+                        }
+                    };
+                    handle_connection(stream, client_uid, started, permit);
+                }
                 Err(error) => tracing::warn!(%error, "accept failed"),
             },
         }
@@ -129,8 +158,13 @@ async fn serve(listener: UnixListener, client_uid: u32, token: CancellationToken
 
 /// Checks the kernel-provided credentials of one connection. A peer that is
 /// not the one uid the helper serves is dropped at once; an authorized peer
-/// gets its connection held open until the client goes away.
-fn handle_connection(stream: UnixStream, client_uid: u32) {
+/// gets its requests served on that connection.
+fn handle_connection(
+    stream: UnixStream,
+    client_uid: u32,
+    started: Instant,
+    permit: OwnedSemaphorePermit,
+) {
     let cred = match peer::peer_cred(stream.as_raw_fd()) {
         Ok(cred) => cred,
         Err(error) => {
@@ -150,19 +184,74 @@ fn handle_connection(stream: UnixStream, client_uid: u32) {
     }
 
     tracing::info!(uid = cred.uid, pid = cred.pid, "client connected");
-    tokio::spawn(hold_connection(stream));
+    tokio::spawn(serve_connection(stream, started, permit));
 }
 
-/// Keeps an authorized connection open until the client closes it. This is
-/// the placeholder for the request protocol that does not exist yet.
-async fn hold_connection(mut stream: UnixStream) {
-    let mut buf = [0u8; 1024];
+/// Serves one authorized connection: NDJSON requests in, one response per
+/// request out. The connection closes when the client goes away, when a
+/// request takes longer than `REQUEST_TIMEOUT`, or when a message breaks the
+/// framing. The permit is held for the whole connection, so it releases
+/// exactly when the connection ends.
+async fn serve_connection(stream: UnixStream, started: Instant, _permit: OwnedSemaphorePermit) {
+    let (read_half, mut write_half) = tokio::io::split(stream);
+    let mut reader = BufReader::new(read_half);
+
     loop {
-        match stream.read(&mut buf).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+        let message = match timeout(REQUEST_TIMEOUT, read_message(&mut reader)).await {
+            Ok(Ok(message)) => message,
+            Ok(Err(error)) => {
+                match error {
+                    CodecError::TooLarge => {
+                        tracing::warn!("request exceeds the message limit, closing connection");
+                        let response = Response::error(
+                            None,
+                            ErrorObject {
+                                code: ErrorCode::PayloadTooLarge,
+                                message: format!("message exceeds {MAX_MESSAGE_BYTES} bytes"),
+                            },
+                        );
+                        if let Err(error) = write_response(&mut write_half, &response).await {
+                            tracing::warn!(%error, "response write failed");
+                        }
+                    }
+                    CodecError::Truncated => tracing::warn!("connection closed mid-message"),
+                    CodecError::Io(error) => tracing::warn!(%error, "request read failed"),
+                }
+                return;
+            }
+            Err(_elapsed) => {
+                tracing::info!("request timeout, closing connection");
+                return;
+            }
+        };
+
+        let Some(line) = message else {
+            tracing::debug!("client closed the connection");
+            return;
+        };
+
+        let response = match Request::parse(&line) {
+            Ok(request) => handler::handle(&request, started),
+            Err(error) => {
+                tracing::warn!(error = %error, "request rejected");
+                error.into_response()
+            }
+        };
+
+        if let Err(error) = write_response(&mut write_half, &response).await {
+            tracing::warn!(%error, "response write failed, closing connection");
+            return;
         }
     }
+}
+
+/// Serializes one response and writes it as a single NDJSON line.
+async fn write_response<W>(writer: &mut W, response: &Response) -> io::Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let line = serde_json::to_vec(response).expect("responses always serialize");
+    write_message(writer, &line).await
 }
 
 /// Resolves on SIGTERM (systemd, docker stop) and on Ctrl+C.
@@ -190,7 +279,8 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use std::io::Read as _;
-    use tokio::time::{timeout, Duration};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::time::Duration;
 
     /// Uid of the user running the tests, which is the uid every test socket
     /// reports as its peer.
@@ -304,13 +394,216 @@ mod tests {
         let (mut client, server) = std::os::unix::net::UnixStream::pair().expect("socket pair");
         server.set_nonblocking(true).expect("nonblocking");
         let server = UnixStream::from_std(server).expect("tokio stream");
+        let permit = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("permit");
 
         // The pair reports the test process uid, so a client uid of anything
         // else must drop the connection.
-        handle_connection(server, own_uid() + 1);
+        handle_connection(server, own_uid() + 1, Instant::now(), permit);
 
         let mut buf = [0u8; 1];
         let read = client.read(&mut buf).expect("read");
         assert_eq!(read, 0, "unauthorized connection stayed open");
+    }
+
+    /// Boots the helper on a test socket and returns a connected authorized
+    /// client, its shutdown token and the socket path.
+    async fn connected_client(name: &str) -> (UnixStream, CancellationToken, PathBuf) {
+        let path = test_socket(name);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+        let token = CancellationToken::new();
+
+        let task = tokio::spawn(run(path.clone(), own_uid(), token.clone()));
+        let stream = connect_when_ready(&path).await;
+
+        // Keep the run task reachable for shutdown through the token only.
+        tokio::spawn(async move {
+            let _ = task.await;
+        });
+
+        (stream, token, path)
+    }
+
+    /// Sends one request as an NDJSON line and returns the parsed response.
+    async fn exchange(stream: &mut UnixStream, json: &str) -> Response {
+        let mut line = json.as_bytes().to_vec();
+        line.push(b'\n');
+        stream.write_all(&line).await.expect("write request");
+        read_response(stream).await
+    }
+
+    /// Reads one NDJSON response line and parses it.
+    async fn read_response(stream: &mut UnixStream) -> Response {
+        let mut reader = BufReader::new(&mut *stream);
+        let line = timeout(Duration::from_millis(500), read_message(&mut reader))
+            .await
+            .expect("response in time")
+            .expect("no transport failure")
+            .expect("connection stayed open");
+        serde_json::from_slice(&line).expect("response is valid json")
+    }
+
+    #[tokio::test]
+    async fn answers_system_ping() {
+        let (mut stream, token, path) = connected_client("ping").await;
+
+        let response = exchange(
+            &mut stream,
+            r#"{"version":1,"id":"req-001","operation":"system.ping","payload":{}}"#,
+        )
+        .await;
+
+        assert_eq!(
+            response.status,
+            heimdall_protocol::ResponseStatus::Success
+        );
+        assert_eq!(
+            response.id.map(|id| id.as_str().to_owned()),
+            Some("req-001".into())
+        );
+        assert_eq!(response.data, Some(serde_json::json!({"pong": true})));
+
+        token.cancel();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn answers_system_info() {
+        let (mut stream, token, path) = connected_client("info").await;
+
+        let response = exchange(
+            &mut stream,
+            r#"{"version":1,"id":"req-1","operation":"system.info","payload":{}}"#,
+        )
+        .await;
+
+        assert_eq!(
+            response.status,
+            heimdall_protocol::ResponseStatus::Success
+        );
+        let data = response.data.expect("data");
+        assert_eq!(
+            data.get("protocol_version"),
+            Some(&serde_json::json!(heimdall_protocol::PROTOCOL_VERSION))
+        );
+
+        token.cancel();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn rejects_wrong_protocol_version() {
+        let (mut stream, token, path) = connected_client("version").await;
+
+        let response = exchange(
+            &mut stream,
+            r#"{"version":2,"id":"req-7","operation":"system.ping","payload":{}}"#,
+        )
+        .await;
+
+        assert_eq!(response.status, heimdall_protocol::ResponseStatus::Error);
+        assert_eq!(
+            response.error.expect("error").code,
+            ErrorCode::UnsupportedVersion
+        );
+        assert_eq!(
+            response.id.map(|id| id.as_str().to_owned()),
+            Some("req-7".into())
+        );
+
+        token.cancel();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn rejects_unknown_operation() {
+        let (mut stream, token, path) = connected_client("unknown-op").await;
+
+        let response = exchange(
+            &mut stream,
+            r#"{"version":1,"id":"req-1","operation":"system.exec","payload":{}}"#,
+        )
+        .await;
+
+        assert_eq!(
+            response.error.expect("error").code,
+            ErrorCode::UnknownOperation
+        );
+
+        token.cancel();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn refuses_unimplemented_operation() {
+        let (mut stream, token, path) = connected_client("unimplemented").await;
+
+        let response = exchange(
+            &mut stream,
+            r#"{"version":1,"id":"req-1","operation":"nginx.reload","payload":{}}"#,
+        )
+        .await;
+
+        assert_eq!(
+            response.error.expect("error").code,
+            ErrorCode::UnsupportedOperation
+        );
+
+        token.cancel();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn answers_garbage_and_keeps_serving() {
+        let (mut stream, token, path) = connected_client("garbage").await;
+
+        let response = exchange(&mut stream, "this is not json").await;
+        assert_eq!(response.status, heimdall_protocol::ResponseStatus::Error);
+        assert_eq!(
+            response.error.expect("error").code,
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(response.id, None);
+
+        // A broken request must not poison the connection.
+        let response = exchange(
+            &mut stream,
+            r#"{"version":1,"id":"req-2","operation":"system.ping","payload":{}}"#,
+        )
+        .await;
+        assert_eq!(
+            response.status,
+            heimdall_protocol::ResponseStatus::Success
+        );
+
+        token.cancel();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn drops_oversized_message() {
+        let (mut stream, token, path) = connected_client("oversized").await;
+
+        let mut line = vec![b'x'; MAX_MESSAGE_BYTES + 16];
+        line.push(b'\n');
+        // The helper closes mid-write by design, so a broken pipe here is
+        // expected and not a failure.
+        let _ = stream.write_all(&line).await;
+
+        let response = read_response(&mut stream).await;
+        assert_eq!(
+            response.error.expect("error").code,
+            ErrorCode::PayloadTooLarge
+        );
+        assert_eq!(response.id, None);
+
+        // The connection is closed after an unrecoverable framing error.
+        let mut reader = BufReader::new(&mut stream);
+        let end = timeout(Duration::from_millis(500), read_message(&mut reader)).await;
+        assert!(matches!(end, Ok(Ok(None))), "connection was not closed");
+
+        token.cancel();
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

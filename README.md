@@ -16,6 +16,8 @@ Documentation lives in [`docs/`](docs/README.md): see
   every subsystem in one process.
 - `crates/server`: HTTP subsystem as a library crate. Embeds `frontend/dist` into
   the binary at compile time.
+- `crates/heimdall-protocol`: wire protocol shared by both binaries: message
+  types, the closed operation set and the NDJSON codec.
 - `crates/heimdall-privileged`: separate binary that runs privileged operations on
   behalf of the main process. Builds independently from `heimdall`.
 - `frontend`: React application.
@@ -78,9 +80,68 @@ Every connection is authenticated through `SO_PEERCRED`, so the kernel reports
 the peer uid and pid and the client cannot forge them the way it could forge
 anything sent over the socket. A peer whose uid is not the `heimdall` user is
 logged and dropped at once, as is a connection whose credentials cannot be
-read. Nothing else about a request is trusted. The protocol between the two
-binaries is not defined yet: an authorized connection is accepted and held open
-until the client closes it. This is a bootstrap only.
+read. Nothing else about a request is trusted.
+
+### Wire protocol
+
+Both binaries speak the protocol defined in `crates/heimdall-protocol`:
+NDJSON over the unix socket, UTF-8, one JSON document per line, one request
+answered by one response on the same connection.
+
+A request:
+
+```json
+{"version":1,"id":"req-001","operation":"system.ping","payload":{}}
+```
+
+A successful response:
+
+```json
+{"version":1,"id":"req-001","status":"success","data":{"pong":true},"error":null}
+```
+
+A failed response, here for an unknown operation:
+
+```json
+{"version":1,"id":"req-001","status":"error","data":null,"error":{"code":"UNKNOWN_OPERATION","message":"operation system.exec is not defined"}}
+```
+
+The `id` is echoed from the request so the client can match responses to
+requests. It is `null` only when the request broke before an id could be read.
+
+Operations of protocol version 1:
+
+| Operation        | Payload               | Behavior                                     |
+| ---------------- | --------------------- | -------------------------------------------- |
+| `system.ping`    | `{}`                  | Answers `{"pong":true}`.                     |
+| `system.info`    | `{}`                  | Protocol version, helper version, uptime.    |
+| `nginx.validate` | `{}`                  | Answers `UNSUPPORTED_OPERATION` for now.      |
+| `nginx.reload`   | `{}`                  | Answers `UNSUPPORTED_OPERATION` for now.      |
+| `nginx.restart`  | `{}`                  | Answers `UNSUPPORTED_OPERATION` for now.      |
+| `service.status` | `{"service":"nginx"}` | Answers `UNSUPPORTED_OPERATION` for now.      |
+| `service.restart`| `{"service":"nginx"}` | Answers `UNSUPPORTED_OPERATION` for now.      |
+
+The operations that touch nginx or systemd stay unimplemented until the access
+policy exists that says which services and configuration paths each of them may
+touch. The helper alone will decide what an operation acts on: no message names
+a command, a path or an executable, and `service` is an identifier the helper
+maps to units itself, never a unit name supplied by the client.
+
+The transport is strict on purpose:
+
+- Unknown fields anywhere in a message are rejected.
+- Unknown operations are rejected.
+- A payload that does not match its operation is rejected.
+- A request id must be printable and short; a service identifier must match
+  `[a-z0-9._-]+`.
+- A message over 1 MiB is refused with `PAYLOAD_TOO_LARGE` and the connection
+  is closed, as it is after any framing error.
+- A request left unanswered for 30 seconds closes the connection, and at most
+  8 connections are served at once.
+
+Error codes are a closed set: `INVALID_REQUEST`, `UNKNOWN_OPERATION`,
+`INVALID_PAYLOAD`, `UNSUPPORTED_VERSION`, `UNSUPPORTED_OPERATION`,
+`PAYLOAD_TOO_LARGE`, `INTERNAL_ERROR`.
 
 ## API
 
