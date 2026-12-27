@@ -9,6 +9,8 @@ organized. Start here, then read the subsystem pages.
   subsystem, configuration and the process model.
 - [Frontend](frontend.md): React application, its build output and how it ends
   up inside the server binary.
+- [Installation](install.md): `install.sh`, the release asset contract, the
+  installed layout, updates and uninstalling.
 
 ## At a glance
 

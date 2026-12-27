@@ -31,6 +31,27 @@ For frontend hot reload run `bun run dev` in `frontend/` separately.
 | -------- | ------- | ------------------ |
 | `PORT`   | `3000`  | HTTP listen port.  |
 
+## Installing
+
+On a Linux server with systemd (x86_64 or aarch64):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Ssentiago/heimdall/main/install.sh | sh
+```
+
+The installer downloads prebuilt binaries from GitHub Releases, creates the
+`heimdall` system account and the directory layout, installs the systemd units
+and starts both services. It needs no compiler and no development tools.
+Running it again updates the installation and keeps configuration and data.
+
+```bash
+sh install.sh --uninstall          # remove the installation, keep data
+sh install.sh --uninstall --purge  # remove everything
+```
+
+See [docs/install.md](docs/install.md) for the full option list, the release
+asset contract and the installed layout.
+
 ## API
 
 - `GET /api/health` returns `{"status":"ok"}`.
