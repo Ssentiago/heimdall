@@ -32,8 +32,12 @@ anchor be steered at runtime.
   over the socket.
 - Only the `heimdall` uid is served. A connection from any other uid is logged
   and dropped at once, as is a connection whose credentials cannot be read.
-- The socket file is created owner-only. At startup a stale socket file left by
-  an earlier run is removed; a path that exists and is not a socket is refused.
+- The socket is owned by `root` and group-owned by the `heimdall` user with
+  `0660`, so the unprivileged main process can connect while other system users
+  cannot. File access and process identity are checked separately: the
+  `SO_PEERCRED` uid check still runs on every connection. At startup a stale
+  socket file left by an earlier run is removed; a path that exists and is not
+  a socket is refused.
 - Fail closed. If the `heimdall` user cannot be resolved at startup, the process
   exits and serves nobody.
 - No message can ask the helper to run an arbitrary command. The protocol has a

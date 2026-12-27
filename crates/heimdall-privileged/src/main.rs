@@ -4,7 +4,7 @@ mod peer;
 use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{chown, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -48,8 +48,8 @@ const MAX_CONNECTIONS: usize = 8;
 async fn main() {
     tracing_subscriber::fmt::init();
 
-    let client_uid = match peer::resolve_uid(CLIENT_USER) {
-        Ok(uid) => uid,
+    let client = match peer::resolve_user(CLIENT_USER) {
+        Ok(ids) => ids,
         Err(error) => {
             tracing::error!(
                 %error,
@@ -59,7 +59,12 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    tracing::info!(user = CLIENT_USER, client_uid, "client identity resolved");
+    tracing::info!(
+        user = CLIENT_USER,
+        client_uid = client.uid,
+        client_gid = client.gid,
+        "client identity resolved"
+    );
 
     let token = CancellationToken::new();
 
@@ -72,7 +77,14 @@ async fn main() {
         }
     });
 
-    if let Err(error) = run(PathBuf::from(SOCKET_PATH), client_uid, token.clone()).await {
+    if let Err(error) = run(
+        PathBuf::from(SOCKET_PATH),
+        client.uid,
+        client.gid,
+        token.clone(),
+    )
+    .await
+    {
         tracing::error!(%error, "privileged listener failed");
         std::process::exit(1);
     }
@@ -82,9 +94,14 @@ async fn main() {
 
 /// Binds the control socket and serves until the token is cancelled, then
 /// removes the socket file and returns.
-async fn run(socket_path: PathBuf, client_uid: u32, token: CancellationToken) -> io::Result<()> {
+async fn run(
+    socket_path: PathBuf,
+    client_uid: u32,
+    client_gid: u32,
+    token: CancellationToken,
+) -> io::Result<()> {
     let listener = bind(&socket_path)?;
-    restrict_socket(&socket_path)?;
+    restrict_socket(&socket_path, client_gid)?;
     tracing::info!("privileged socket listening on {}", socket_path.display());
 
     serve(listener, client_uid, token).await;
@@ -123,10 +140,13 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
     fs::remove_file(path)
 }
 
-/// The control socket is owner-only until the protocol defines who the client
-/// is and what it may ask for.
-fn restrict_socket(path: &Path) -> io::Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+/// The control socket stays owned by root but is group-owned by the client
+/// user's group with `0660`, so the unprivileged main process can connect
+/// while other system users cannot. `SO_PEERCRED` then checks the actual peer
+/// uid, so file access and process identity are verified separately.
+fn restrict_socket(path: &Path, client_gid: u32) -> io::Result<()> {
+    chown(path, None, Some(client_gid))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o660))
 }
 
 /// Accepts connections until the token is cancelled. Every connection must
@@ -279,6 +299,7 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::time::Duration;
 
@@ -287,6 +308,12 @@ mod tests {
     fn own_uid() -> u32 {
         // SAFETY: `geteuid` has no preconditions and never fails.
         unsafe { libc::geteuid() }
+    }
+
+    /// Gid of the user running the tests, used as the client group.
+    fn own_gid() -> u32 {
+        // SAFETY: `getegid` has no preconditions and never fails.
+        unsafe { libc::getegid() }
     }
 
     fn test_socket(name: &str) -> PathBuf {
@@ -334,6 +361,26 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    #[tokio::test]
+    async fn restrict_socket_grants_client_group() {
+        let path = test_socket("restrict");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+
+        let listener = bind(&path).expect("bind listener");
+        restrict_socket(&path, own_gid()).expect("restrict socket");
+
+        let metadata = fs::metadata(&path).expect("socket metadata");
+        let mode = metadata.permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660, "socket must be group-accessible");
+        assert_eq!(
+            metadata.gid(),
+            own_gid(),
+            "socket group must be the client group"
+        );
+        drop(listener);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn bind_refuses_regular_file() {
         let path = test_socket("regular-file");
@@ -351,7 +398,7 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
         let token = CancellationToken::new();
 
-        let task = tokio::spawn(run(path.clone(), own_uid(), token.clone()));
+        let task = tokio::spawn(run(path.clone(), own_uid(), own_gid(), token.clone()));
         let mut stream = connect_when_ready(&path).await;
 
         // An authorized connection is served, so the peer sees an open stream.
@@ -372,7 +419,7 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
         let token = CancellationToken::new();
 
-        let task = tokio::spawn(run(path.clone(), own_uid() + 1, token.clone()));
+        let task = tokio::spawn(run(path.clone(), own_uid() + 1, own_gid(), token.clone()));
         let mut stream = connect_when_ready(&path).await;
 
         // An unauthorized connection is dropped at once: the first read sees
@@ -414,7 +461,7 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
         let token = CancellationToken::new();
 
-        let task = tokio::spawn(run(path.clone(), own_uid(), token.clone()));
+        let task = tokio::spawn(run(path.clone(), own_uid(), own_gid(), token.clone()));
         let stream = connect_when_ready(&path).await;
 
         // Keep the run task reachable for shutdown through the token only.

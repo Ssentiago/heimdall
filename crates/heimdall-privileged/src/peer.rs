@@ -48,9 +48,16 @@ pub fn peer_cred(socket: RawFd) -> io::Result<PeerCred> {
     })
 }
 
-/// Resolves a login name to its uid through the system user database.
+/// uid and gid of a resolved login name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserIds {
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Resolves a login name to its uid and gid through the system user database.
 /// Returns `NotFound` when no such user exists.
-pub fn resolve_uid(name: &str) -> io::Result<u32> {
+pub fn resolve_user(name: &str) -> io::Result<UserIds> {
     let c_name = CString::new(name)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "user name contains NUL"))?;
 
@@ -81,7 +88,10 @@ pub fn resolve_uid(name: &str) -> io::Result<u32> {
         ));
     }
 
-    Ok(passwd.pw_uid)
+    Ok(UserIds {
+        uid: passwd.pw_uid,
+        gid: passwd.pw_gid,
+    })
 }
 
 /// Whether a client may talk to the helper. The whole trust model is one
@@ -146,12 +156,15 @@ mod tests {
                 .to_owned()
         };
 
-        assert_eq!(resolve_uid(&name).expect("resolve own user"), uid);
+        let ids = resolve_user(&name).expect("resolve own user");
+        assert_eq!(ids.uid, uid);
+        assert_eq!(ids.gid, unsafe { libc::getegid() });
     }
 
     #[test]
     fn missing_user_is_not_found() {
-        let error = resolve_uid("heimdall-privileged-no-such-user").expect_err("user must not exist");
+        let error =
+            resolve_user("heimdall-privileged-no-such-user").expect_err("user must not exist");
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 }

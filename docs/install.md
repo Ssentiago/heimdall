@@ -120,10 +120,6 @@ non-zero with a `journalctl` hint when any check fails.
 
 ## Known gap
 
-The helper creates `/run/heimdall/privileged.sock` with mode `0600` owned by
-root, while the protocol documentation says the only accepted client is the
-`heimdall` user. The two cannot both be true: the unprivileged main
-application cannot connect to a root-owned `0600` socket. Nothing connects to
-the socket yet, so an installed system works today, but the ownership has to
-be settled in `heimdall-privileged` before the main application speaks the
-control protocol.
+None. The helper creates `/run/heimdall/privileged.sock` as `root:heimdall`
+with mode `0660` and verifies the connecting uid through `SO_PEERCRED`, so the
+unprivileged `heimdall` user can connect and other system users cannot.
