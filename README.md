@@ -2,6 +2,9 @@
 
 Homelab manager.
 
+Documentation lives in [`docs/`](docs/README.md): see
+[backend](docs/backend.md) and [frontend](docs/frontend.md).
+
 ## Stack
 
 - Backend: Rust, axum. Serves the API and the built frontend from a single binary.
